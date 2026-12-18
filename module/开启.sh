@@ -1,0 +1,108 @@
+#!/system/bin/sh
+# ==============================================================================
+# usque-ksu · 启动（停机卡 · nativetun + 策略路由）
+#
+# 与 AMY-V3 的差别：本模块不做 eBPF 入站劫持，全部流量由 nativetun 的虚拟网卡
+# 承接；usque 自己的隧道连接靠 SO_MARK 走物理网卡，不写回环规则、不动 iptables。
+#
+# 自回环防线只有一个判据：`--mark` 打上的那个 fwmark 值 + 现查的物理路由表。
+# 进程异常退出时（kill -9）规则会残留 —— 关闭.sh 负责清掉。
+# ==============================================================================
+MODDIR="${0%/*}"
+[ "$MODDIR" = "$0" ] && MODDIR="."
+MODDIR="$(cd "$MODDIR" && pwd)"
+export PATH="/data/adb/ap/bin:/data/adb/ksu/bin:/data/adb/magisk:/data/data/com.termux/files/usr/bin:$PATH:/system/bin:/system/xbin"
+
+INI_FILE="$MODDIR/配置.ini"
+if [ ! -f "$MODDIR/common.sh" ]; then
+    echo "❌ 缺少 $MODDIR/common.sh"
+    exit 1
+fi
+. "$MODDIR/common.sh"
+
+# ---- 0. 前置检查（全部在任何修改之前完成）----
+if [ ! -f "$INI_FILE" ]; then
+    echo "❌ 缺少配置文件：$INI_FILE"
+    exit 1
+fi
+if [ ! -x "$MODDIR/usque" ]; then
+    echo "❌ 缺少核心可执行文件：$MODDIR/usque"
+    exit 1
+fi
+
+SNI=$(read_kv 'SNI|sni|sni_address'); [ -z "$SNI" ] && SNI="mclient.alipay.com"
+CONFIG_JSON=$(read_kv '配置|config'); [ -z "$CONFIG_JSON" ] && CONFIG_JSON="$MODDIR/config.json"
+ROUTE_TABLE=$(read_kv '路由表|route_table'); [ -z "$ROUTE_TABLE" ] && ROUTE_TABLE=12345
+MARK=$(read_kv 'mark|fwmark'); [ -z "$MARK" ] && MARK=0x1234
+MTU=$(read_kv 'MTU|mtu'); [ -z "$MTU" ] && MTU=1280
+IFACE=$(read_kv '网卡名|interface_name'); [ -z "$IFACE" ] && IFACE=""
+AUTO_START=$(read_kv '开机自启|autostart'); [ -z "$AUTO_START" ] && AUTO_START="0"
+HTTP2=$(read_kv 'HTTP2|http2'); [ -z "$HTTP2" ] && HTTP2=1
+CONNECT_PORT=$(read_kv '连接端口|connect_port'); [ -z "$CONNECT_PORT" ] && CONNECT_PORT=443
+
+echo "=========================================="
+echo "   usque-ksu 启动 (停机卡 · WARP MASQUE)"
+echo "=========================================="
+echo "  配置       : $CONFIG_JSON"
+echo "  SNI        : $SNI"
+echo "  路由表     : $ROUTE_TABLE (mark $MARK)"
+echo "  MTU        : $MTU"
+echo "  传输       : $([ "$HTTP2" = "1" ] && echo 'HTTP/2 over TCP+TLS' || echo 'HTTP/3 over QUIC')"
+echo "  连接端口   : $CONNECT_PORT"
+echo "  开机自启   : $AUTO_START"
+echo "------------------------------------------"
+
+# ---- 1. 清理残留（确保不在脏状态上启动）----
+if ! sh "$MODDIR/关闭.sh" >/dev/null 2>&1; then
+    echo "❌ 残留清理失败，拒绝在脏状态上启动"
+    exit 1
+fi
+
+# ---- 2. 拉起核心进程 ----
+LOG_FILE="$MODDIR/client.log"
+: > "$LOG_FILE"
+{
+    echo "===== usque-ksu 启动 $(date '+%Y-%m-%d %H:%M:%S') ====="
+    echo "SNI=$SNI ROUTE_TABLE=$ROUTE_TABLE MARK=$MARK MTU=$MTU HTTP2=$HTTP2"
+} >> "$LOG_FILE"
+
+ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TABLE' --mark '$MARK' --mtu '$MTU' --connect-port '$CONNECT_PORT'"
+[ "$HTTP2" = "1" ] && ARGS="$ARGS --http2"
+[ -n "$IFACE" ] && ARGS="$ARGS --interface-name '$IFACE'"
+# 停机卡必然要 --no-pq：ClientHello 带 PQ 混合 key share 会顶到 1496B > MTU 1400
+ARGS="$ARGS --no-pq"
+
+if command -v setsid >/dev/null 2>&1; then
+    su 0:0 -c "setsid '$MODDIR/usque' $ARGS </dev/null >> '$LOG_FILE' 2>&1 &"
+else
+    su 0:0 -c "nohup '$MODDIR/usque' $ARGS </dev/null >> '$LOG_FILE' 2>&1 &"
+fi
+sleep 1.5
+PID=$(pgrep -f "$MODDIR/usque nativetun" | tail -1)
+[ -z "$PID" ] && PID=$(pgrep -f "usque nativetun" | tail -1)
+if [ -n "$PID" ]; then
+    echo "$PID" > "$MODDIR/usque.pid"
+fi
+sleep 1.0
+
+if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
+    echo "❌ 核心进程启动失败，最新日志："
+    tail -30 "$LOG_FILE"
+    exit 1
+fi
+echo "  [+] 核心进程已就绪 (PID: $PID)"
+
+# ---- 3. 确认 TUN 真起来了（这是唯一的入站手段）----
+if ! ip link show "$([ -n "$IFACE" ] && echo "$IFACE" || echo usque)" >/dev/null 2>&1; then
+    # 接口名由内核分配，按进程的 tun 名字再查一次
+    TUN_NAME=$(ip -o link show 2>/dev/null | awk '{print $2}' | tr -d ':' | grep -E '^usque|^tun' | head -1)
+    if [ -z "$TUN_NAME" ]; then
+        echo "  [✖] 没有看到 TUN 接口 —— 进程在跑但没有接管"
+        tail -20 "$LOG_FILE"
+        exit 1
+    fi
+fi
+echo "  [+] TUN 已建立"
+
+echo "🎉 启动完成（WARP MASQUE over $([ "$HTTP2" = "1" ] && echo h2 || echo h3)）"
+echo "   撤销关闭：sh 关闭.sh"
