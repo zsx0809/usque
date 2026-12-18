@@ -36,6 +36,18 @@ const (
 	capturePriority = 9000
 )
 
+// newRule returns a netlink.Rule with the sentinel defaults NewRule() sets
+// (Priority/Goto/Flow = -1, Suppress* = -1).
+//
+// 【必须用它，不能写 &netlink.Rule{}】netlink 的 ruleHandle 里
+// `if rule.Goto >= 0 { msg.Type = FR_ACT_GOTO }` —— 零值 Goto=0 会让每条规则
+// 都被编码成「goto 动作」，内核直接回 EINVAL（实测：
+// `add mark rule (family 2): invalid argument`）。Flow 同理（`>= 0` 时写
+// FRA_FLOW=0）。
+func newRule() *netlink.Rule {
+	return netlink.NewRule()
+}
+
 // ApplyPolicyRouting installs the ip rule / route pieces. Idempotent: any
 // stale objects of the same priority/table are removed first.
 //
@@ -69,13 +81,12 @@ func ApplyPolicyRouting(cfg PolicyRoutingConfig, devName string) error {
 		if mt.table == 0 {
 			continue
 		}
-		markRule := &netlink.Rule{
-			Priority: markPriority,
-			Family:   mt.family,
-			Mark:     cfg.Mark,
-			Mask:     &mask,
-			Table:    mt.table,
-		}
+		markRule := newRule()
+		markRule.Priority = markPriority
+		markRule.Family = mt.family
+		markRule.Mark = cfg.Mark
+		markRule.Mask = &mask
+		markRule.Table = mt.table
 		_ = netlink.RuleDel(markRule)
 		if err := netlink.RuleAdd(markRule); err != nil {
 			return fmt.Errorf("policy routing: add mark rule (family %d): %w", mt.family, err)
@@ -87,7 +98,10 @@ func ApplyPolicyRouting(cfg PolicyRoutingConfig, devName string) error {
 		families = append(families, netlink.FAMILY_V6)
 	}
 	for _, fam := range families {
-		rule := &netlink.Rule{Priority: capturePriority, Family: fam, Table: cfg.Table}
+		rule := newRule()
+		rule.Priority = capturePriority
+		rule.Family = fam
+		rule.Table = cfg.Table
 		_ = netlink.RuleDel(rule)
 		if err := netlink.RuleAdd(rule); err != nil {
 			return fmt.Errorf("policy routing: add capture rule (family %d): %w", fam, err)
@@ -129,17 +143,25 @@ func RemovePolicyRouting(cfg PolicyRoutingConfig) {
 			if mt.table == 0 {
 				continue
 			}
-			_ = netlink.RuleDel(&netlink.Rule{
-				Priority: markPriority,
-				Family:   mt.family,
-				Mark:     cfg.Mark,
-				Mask:     &mask,
-				Table:    mt.table,
-			})
+			delRule := newRule()
+			delRule.Priority = markPriority
+			delRule.Family = mt.family
+			delRule.Mark = cfg.Mark
+			delRule.Mask = &mask
+			delRule.Table = mt.table
+			_ = netlink.RuleDel(delRule)
 		}
 	}
-	_ = netlink.RuleDel(&netlink.Rule{Priority: capturePriority, Family: netlink.FAMILY_V4, Table: cfg.Table})
-	_ = netlink.RuleDel(&netlink.Rule{Priority: capturePriority, Family: netlink.FAMILY_V6, Table: cfg.Table})
+	delV4 := newRule()
+	delV4.Priority = capturePriority
+	delV4.Family = netlink.FAMILY_V4
+	delV4.Table = cfg.Table
+	_ = netlink.RuleDel(delV4)
+	delV6 := newRule()
+	delV6.Priority = capturePriority
+	delV6.Family = netlink.FAMILY_V6
+	delV6.Table = cfg.Table
+	_ = netlink.RuleDel(delV6)
 	// 【RouteDel 必须给 Dst】netlink 的 prepareRouteReq 在 Dst/Src/Gw 全空时
 	// 直接返回 "either Dst.IP, Src.IP or Gw must be set" —— 不给 Dst 的删除
 	// 是静默失败的，表里的默认路由会一直留着，直到表被 flush。
@@ -151,14 +173,6 @@ func RemovePolicyRouting(cfg PolicyRoutingConfig) {
 			_ = netlink.RouteDel(&netlink.Route{Table: cfg.Table, Family: netlink.FAMILY_V6, Dst: dst})
 		}
 	}
-}
-
-// FamilyOf maps an IP to a netlink address family.
-func FamilyOf(ip net.IP) int {
-	if ip == nil || ip.To4() == nil {
-		return netlink.FAMILY_V6
-	}
-	return netlink.FAMILY_V4
 }
 
 // PhysicalTableFor returns the routing table netd currently uses for traffic
