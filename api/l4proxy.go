@@ -11,6 +11,7 @@ import (
 	"sync"
 	"time"
 
+	"github.com/Diniboy1123/usque/internal"
 	quic "github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 )
@@ -290,9 +291,9 @@ func (p *L4Proxy) closeClientConnIfCurrent(expected *l4HTTP3Client) {
 
 func listenUDPForEndpoint(endpoint *net.UDPAddr) (*net.UDPConn, error) {
 	if endpoint.IP.To4() == nil {
-		return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6zero})
+		return internal.ListenUDP("udp", &net.UDPAddr{IP: net.IPv6zero})
 	}
-	return net.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
+	return internal.ListenUDP("udp", &net.UDPAddr{IP: net.IPv4zero})
 }
 
 func closeL4HTTP3(udpConn *net.UDPConn, quicConn *quic.Conn) {

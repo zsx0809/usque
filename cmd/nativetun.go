@@ -3,6 +3,10 @@ package cmd
 import (
 	"context"
 	"log"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/Diniboy1123/usque/api"
@@ -18,6 +22,13 @@ type tunDevice struct {
 	ipv4     bool
 	ipv6     bool
 	persist  bool
+}
+
+// routeRule is the policy-routing configuration installed after the TUN is up.
+// Zero value = disabled (upstream behaviour: the user sets up routing by hand).
+type routeRule struct {
+	table int
+	mark  uint32
 }
 
 var nativeTunCmd = &cobra.Command{
@@ -167,6 +178,18 @@ var nativeTunCmd = &cobra.Command{
 			return
 		}
 
+		routeTable, err := cmd.Flags().GetInt("route-table")
+		if err != nil {
+			cmd.Printf("Failed to get route-table flag: %v\n", err)
+			return
+		}
+
+		mark, err := cmd.Flags().GetUint32("mark")
+		if err != nil {
+			cmd.Printf("Failed to get mark flag: %v\n", err)
+			return
+		}
+
 		onConnect, err := cmd.Flags().GetString("on-connect")
 		if err != nil {
 			cmd.Printf("Failed to get on-connect flag: %v\n", err)
@@ -195,6 +218,43 @@ var nativeTunCmd = &cobra.Command{
 		}
 
 		log.Printf("Created TUN device: %s", t.name)
+
+		// 【停机卡适配】把系统流量导进 TUN，同时用 SO_MARK 让 usque 自己的
+		// 隧道连接走物理网卡 —— 这是全链路唯一的自回环防线。
+		rule := routeRule{table: routeTable, mark: mark}
+		if rule.table != 0 {
+			if rule.mark == 0 {
+				log.Fatalf("route table %d requires --mark (otherwise the tunnel loops into itself)", rule.table)
+			}
+			internal.Mark = rule.mark
+			endpointIP := endpointIPOf(endpoint)
+			physTable := internal.PhysicalTableFor(endpointIP)
+			if physTable == 0 {
+				log.Fatalf("cannot resolve the physical routing table for endpoint %s; is the network up?", endpointIP)
+			}
+			cfg := internal.PolicyRoutingConfig{
+				Table:     rule.table,
+				Mark:      rule.mark,
+				MarkTable: physTable,
+				Family:    internal.FamilyOf(endpointIP),
+				CaptureV6: t.ipv6,
+			}
+			if err := internal.ApplyPolicyRouting(cfg, t.name); err != nil {
+				log.Fatalf("Failed to install policy routing: %v", err)
+			}
+			log.Printf("Policy routing installed: mark=0x%x → table %d (physical), capture → table %d (dev %s)",
+				rule.mark, physTable, rule.table, t.name)
+
+			// 退出时把规则撤掉：进程被 kill -9 时没机会跑，所以模块侧还需要
+			// 一条同等的清理（见 KSU 脚本）。
+			sigc := make(chan os.Signal, 1)
+			signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
+			go func() {
+				<-sigc
+				internal.RemovePolicyRouting(cfg)
+				os.Exit(0)
+			}()
+		}
 
 		hookEnv := map[string]string{
 			"USQUE_MODE":  "nativetun",
@@ -242,5 +302,18 @@ func init() {
 	nativeTunCmd.Flags().Bool("persist", false, "Linux only: Keep the TUN interface after exit")
 	nativeTunCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
 	nativeTunCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
+	nativeTunCmd.Flags().Int("route-table", 0, "Routing table to install for the TUN default route (0 = do not touch routing)")
+	nativeTunCmd.Flags().Uint32("mark", 0, "Socket fwmark for usque's own outbound sockets (required when --route-table is set)")
 	rootCmd.AddCommand(nativeTunCmd)
+}
+
+// endpointIPOf extracts the IP from an endpoint address.
+func endpointIPOf(addr net.Addr) net.IP {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.IP
+	case *net.UDPAddr:
+		return a.IP
+	}
+	return nil
 }
