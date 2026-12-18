@@ -16,14 +16,14 @@ type PolicyRoutingConfig struct {
 	Table int
 	// Mark is the fwmark applied to usque's own sockets.
 	Mark uint32
-	// MarkTable is the routing table Android's netd currently uses for the
-	// endpoint's physical path (discovered via RouteGet, not hardcoded).
-	MarkTable int
-	// Family is the address family of the endpoint (netlink.FAMILY_V4 / V6);
-	// the mark rule only applies to that family.
-	Family int
-	// CaptureV6 also installs an IPv6 capture rule (requires the tunnel to
-	// carry IPv6).
+	// MarkTableV4 / MarkTableV6 are the routing tables Android's netd currently
+	// uses for the endpoint's physical path, one per family. Discovered via
+	// RouteGet at setup time (netd renumbers them on network change).
+	// A zero value means "that family is not routed through the tunnel".
+	MarkTableV4 int
+	MarkTableV6 int
+	// CaptureV6 installs the IPv6 capture rule and default route (requires the
+	// tunnel to carry IPv6).
 	CaptureV6 bool
 }
 
@@ -47,8 +47,8 @@ func ApplyPolicyRouting(cfg PolicyRoutingConfig, devName string) error {
 	if cfg.Table == 0 {
 		return nil
 	}
-	if cfg.Mark == 0 || cfg.MarkTable == 0 {
-		return fmt.Errorf("policy routing: mark (%d) and mark table (%d) must be non-zero", cfg.Mark, cfg.MarkTable)
+	if cfg.Mark == 0 || cfg.MarkTableV4 == 0 {
+		return fmt.Errorf("policy routing: mark (%d) and mark table (%d) must be non-zero", cfg.Mark, cfg.MarkTableV4)
 	}
 	link, err := netlink.LinkByName(devName)
 	if err != nil {
@@ -56,16 +56,30 @@ func ApplyPolicyRouting(cfg PolicyRoutingConfig, devName string) error {
 	}
 
 	mask := uint32(0xffffffff)
-	markRule := &netlink.Rule{
-		Priority: markPriority,
-		Family:   cfg.Family,
-		Mark:     cfg.Mark,
-		Mask:     &mask,
-		Table:    cfg.MarkTable,
+	// 【必须两族各一条 mark 规则】ip rule 是分协议族的独立表；只装 v4 那条，
+	// IPv6 的 usque 隧道连接就会被下方的 v6 捕获规则导进 TUN —— 自回环。
+	markTables := []struct {
+		family int
+		table  int
+	}{
+		{netlink.FAMILY_V4, cfg.MarkTableV4},
+		{netlink.FAMILY_V6, cfg.MarkTableV6},
 	}
-	_ = netlink.RuleDel(markRule)
-	if err := netlink.RuleAdd(markRule); err != nil {
-		return fmt.Errorf("policy routing: add mark rule: %w", err)
+	for _, mt := range markTables {
+		if mt.table == 0 {
+			continue
+		}
+		markRule := &netlink.Rule{
+			Priority: markPriority,
+			Family:   mt.family,
+			Mark:     cfg.Mark,
+			Mask:     &mask,
+			Table:    mt.table,
+		}
+		_ = netlink.RuleDel(markRule)
+		if err := netlink.RuleAdd(markRule); err != nil {
+			return fmt.Errorf("policy routing: add mark rule (family %d): %w", mt.family, err)
+		}
 	}
 
 	families := []int{netlink.FAMILY_V4}
@@ -105,18 +119,38 @@ func RemovePolicyRouting(cfg PolicyRoutingConfig) {
 	}
 	if cfg.Mark != 0 {
 		mask := uint32(0xffffffff)
-		_ = netlink.RuleDel(&netlink.Rule{
-			Priority: markPriority,
-			Family:   cfg.Family,
-			Mark:     cfg.Mark,
-			Mask:     &mask,
-			Table:    cfg.MarkTable,
-		})
+		for _, mt := range []struct {
+			family int
+			table  int
+		}{
+			{netlink.FAMILY_V4, cfg.MarkTableV4},
+			{netlink.FAMILY_V6, cfg.MarkTableV6},
+		} {
+			if mt.table == 0 {
+				continue
+			}
+			_ = netlink.RuleDel(&netlink.Rule{
+				Priority: markPriority,
+				Family:   mt.family,
+				Mark:     cfg.Mark,
+				Mask:     &mask,
+				Table:    mt.table,
+			})
+		}
 	}
 	_ = netlink.RuleDel(&netlink.Rule{Priority: capturePriority, Family: netlink.FAMILY_V4, Table: cfg.Table})
 	_ = netlink.RuleDel(&netlink.Rule{Priority: capturePriority, Family: netlink.FAMILY_V6, Table: cfg.Table})
-	_ = netlink.RouteDel(&netlink.Route{Table: cfg.Table, Family: netlink.FAMILY_V4})
-	_ = netlink.RouteDel(&netlink.Route{Table: cfg.Table, Family: netlink.FAMILY_V6})
+	// 【RouteDel 必须给 Dst】netlink 的 prepareRouteReq 在 Dst/Src/Gw 全空时
+	// 直接返回 "either Dst.IP, Src.IP or Gw must be set" —— 不给 Dst 的删除
+	// 是静默失败的，表里的默认路由会一直留着，直到表被 flush。
+	if _, dst, err := net.ParseCIDR("0.0.0.0/0"); err == nil {
+		_ = netlink.RouteDel(&netlink.Route{Table: cfg.Table, Family: netlink.FAMILY_V4, Dst: dst})
+	}
+	if cfg.CaptureV6 {
+		if _, dst, err := net.ParseCIDR("::/0"); err == nil {
+			_ = netlink.RouteDel(&netlink.Route{Table: cfg.Table, Family: netlink.FAMILY_V6, Dst: dst})
+		}
+	}
 }
 
 // FamilyOf maps an IP to a netlink address family.

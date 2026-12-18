@@ -19,13 +19,19 @@ INI_FILE="$MODDIR/配置.ini"
 if [ -f "$MODDIR/common.sh" ]; then
     . "$MODDIR/common.sh"
 fi
+if [ -f "$MODDIR/log.sh" ]; then
+    . "$MODDIR/log.sh"
+    log_init "关闭.sh"
+else
+    log_i() { printf '%s\n' "$*"; }
+fi
 ROUTE_TABLE=$(read_kv '路由表|route_table'); [ -z "$ROUTE_TABLE" ] && ROUTE_TABLE=12345
 MARK=$(read_kv 'mark|fwmark'); [ -z "$MARK" ] && MARK=0x1234
 IFACE=$(read_kv '网卡名|interface_name')
 
-echo "=========================================="
-echo "   停止 usque-ksu 并还原网络"
-echo "=========================================="
+log_i "=========================================="
+log_i "   停止 usque-ksu 并还原网络"
+log_i "=========================================="
 
 # ---- 1. 停进程 ----
 if [ -f "$MODDIR/usque.pid" ]; then
@@ -47,7 +53,7 @@ while [ "$i" -lt 3 ] && pgrep -f "usque nativetun" >/dev/null 2>&1; do
     i=$((i + 1))
 done
 if pgrep -f "usque nativetun" >/dev/null 2>&1; then
-    echo "  [!] 未响应 TERM，强制终止 (SIGKILL)"
+    log_w "未响应 TERM，强制终止 (SIGKILL)"
     pkill -9 -f "$MODDIR/usque nativetun" 2>/dev/null || true
     pkill -9 -f "usque nativetun" 2>/dev/null || true
     sleep 1
@@ -68,8 +74,8 @@ if command -v ip >/dev/null 2>&1; then
 fi
 
 if pgrep -f "usque nativetun" >/dev/null 2>&1; then
-    echo "❌ 关闭未完成（进程仍在）"
+    log_e "关闭未完成（进程仍在）"
     exit 1
 fi
 
-echo "✅ 已停止 usque-ksu 并还原（无进程、无残留规则）。"
+log_i "已停止 usque-ksu 并还原（无进程、无残留规则）。"

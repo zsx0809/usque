@@ -24,13 +24,6 @@ type tunDevice struct {
 	persist  bool
 }
 
-// routeRule is the policy-routing configuration installed after the TUN is up.
-// Zero value = disabled (upstream behaviour: the user sets up routing by hand).
-type routeRule struct {
-	table int
-	mark  uint32
-}
-
 var nativeTunCmd = &cobra.Command{
 	Use:   "nativetun",
 	Short: "Expose Warp as a native TUN device",
@@ -221,29 +214,35 @@ var nativeTunCmd = &cobra.Command{
 
 		// 【停机卡适配】把系统流量导进 TUN，同时用 SO_MARK 让 usque 自己的
 		// 隧道连接走物理网卡 —— 这是全链路唯一的自回环防线。
-		rule := routeRule{table: routeTable, mark: mark}
-		if rule.table != 0 {
-			if rule.mark == 0 {
-				log.Fatalf("route table %d requires --mark (otherwise the tunnel loops into itself)", rule.table)
+		if routeTable != 0 {
+			if mark == 0 {
+				log.Fatalf("route table %d requires --mark (otherwise the tunnel loops into itself)", routeTable)
 			}
-			internal.Mark = rule.mark
+			internal.Mark = mark
 			endpointIP := endpointIPOf(endpoint)
-			physTable := internal.PhysicalTableFor(endpointIP)
-			if physTable == 0 {
+			physTableV4 := internal.PhysicalTableFor(endpointIP)
+			if physTableV4 == 0 {
 				log.Fatalf("cannot resolve the physical routing table for endpoint %s; is the network up?", endpointIP)
 			}
+			// 【v6 物理表单独探测】endpoint 可能是 v4 字面量，而系统走 IPv6 时
+			// usque 的 v6 连接仍需要被 mark 规则送回物理网卡。拿 config 里的
+			// endpoint_v6 探一次；拿不到（没有 v6）就别装 v6 mark 规则。
+			var physTableV6 int
+			if v6 := net.ParseIP(config.AppConfig.EndpointV6); v6 != nil {
+				physTableV6 = internal.PhysicalTableFor(v6)
+			}
 			cfg := internal.PolicyRoutingConfig{
-				Table:     rule.table,
-				Mark:      rule.mark,
-				MarkTable: physTable,
-				Family:    internal.FamilyOf(endpointIP),
-				CaptureV6: t.ipv6,
+				Table:       routeTable,
+				Mark:        mark,
+				MarkTableV4: physTableV4,
+				MarkTableV6: physTableV6,
+				CaptureV6:   t.ipv6,
 			}
 			if err := internal.ApplyPolicyRouting(cfg, t.name); err != nil {
 				log.Fatalf("Failed to install policy routing: %v", err)
 			}
-			log.Printf("Policy routing installed: mark=0x%x → table %d (physical), capture → table %d (dev %s)",
-				rule.mark, physTable, rule.table, t.name)
+			log.Printf("Policy routing installed: mark=0x%x → v4 table %d / v6 table %d (physical), capture → table %d (dev %s)",
+				mark, physTableV4, physTableV6, routeTable, t.name)
 
 			// 退出时把规则撤掉：进程被 kill -9 时没机会跑，所以模块侧还需要
 			// 一条同等的清理（见 KSU 脚本）。

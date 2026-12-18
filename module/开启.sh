@@ -19,6 +19,12 @@ if [ ! -f "$MODDIR/common.sh" ]; then
     exit 1
 fi
 . "$MODDIR/common.sh"
+if [ ! -f "$MODDIR/log.sh" ]; then
+    echo "❌ 缺少 $MODDIR/log.sh"
+    exit 1
+fi
+. "$MODDIR/log.sh"
+log_init "开启.sh 启动"
 
 # ---- 0. 前置检查（全部在任何修改之前完成）----
 if [ ! -f "$INI_FILE" ]; then
@@ -39,24 +45,26 @@ IFACE=$(read_kv '网卡名|interface_name'); [ -z "$IFACE" ] && IFACE=""
 AUTO_START=$(read_kv '开机自启|autostart'); [ -z "$AUTO_START" ] && AUTO_START="0"
 HTTP2=$(read_kv 'HTTP2|http2'); [ -z "$HTTP2" ] && HTTP2=1
 CONNECT_PORT=$(read_kv '连接端口|connect_port'); [ -z "$CONNECT_PORT" ] && CONNECT_PORT=443
+IPV6=$(read_kv 'IPv6|ipv6|enable_ipv6'); [ -z "$IPV6" ] && IPV6=1
 
-echo "=========================================="
-echo "   usque-ksu 启动 (停机卡 · WARP MASQUE)"
-echo "=========================================="
-echo "  配置       : $CONFIG_JSON"
-echo "  SNI        : $SNI"
-echo "  路由表     : $ROUTE_TABLE (mark $MARK)"
-echo "  MTU        : $MTU"
-echo "  传输       : $([ "$HTTP2" = "1" ] && echo 'HTTP/2 over TCP+TLS' || echo 'HTTP/3 over QUIC')"
-echo "  连接端口   : $CONNECT_PORT"
-echo "  开机自启   : $AUTO_START"
-echo "------------------------------------------"
+log_i "=========================================="
+log_i "   usque-ksu 启动 (停机卡 · WARP MASQUE)"
+log_i "=========================================="
+log_i "  配置       : $CONFIG_JSON"
+log_i "  SNI        : $SNI"
+log_i "  路由表     : $ROUTE_TABLE (mark $MARK)"
+log_i "  隧道 IPv6  : $([ "$IPV6" = "1" ] && echo "启用（同时装 v6 捕获规则）" || echo "关闭（只装 v4 规则）")"
+log_i "  MTU        : $MTU"
+log_i "  传输       : $([ "$HTTP2" = "1" ] && echo 'HTTP/2 over TCP+TLS' || echo 'HTTP/3 over QUIC')"
+log_i "  连接端口   : $CONNECT_PORT"
+log_i "  开机自启   : $AUTO_START"
 
 # ---- 1. 清理残留（确保不在脏状态上启动）----
 if ! sh "$MODDIR/关闭.sh" >/dev/null 2>&1; then
-    echo "❌ 残留清理失败，拒绝在脏状态上启动"
+    log_e "残留清理失败，拒绝在脏状态上启动"
     exit 1
 fi
+log_i "残留清理完成"
 
 # ---- 2. 拉起核心进程 ----
 LOG_FILE="$MODDIR/client.log"
@@ -69,6 +77,7 @@ LOG_FILE="$MODDIR/client.log"
 ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TABLE' --mark '$MARK' --mtu '$MTU' --connect-port '$CONNECT_PORT'"
 [ "$HTTP2" = "1" ] && ARGS="$ARGS --http2"
 [ -n "$IFACE" ] && ARGS="$ARGS --interface-name '$IFACE'"
+[ "$IPV6" != "1" ] && ARGS="$ARGS --no-tunnel-ipv6"
 # 停机卡必然要 --no-pq：ClientHello 带 PQ 混合 key share 会顶到 1496B > MTU 1400
 ARGS="$ARGS --no-pq"
 
@@ -86,23 +95,27 @@ fi
 sleep 1.0
 
 if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
-    echo "❌ 核心进程启动失败，最新日志："
-    tail -30 "$LOG_FILE"
+    log_e "核心进程启动失败，最新日志："
+    tail -30 "$LOG_FILE" | while IFS= read -r _l; do log_i "    $_l"; done
     exit 1
 fi
-echo "  [+] 核心进程已就绪 (PID: $PID)"
+log_i "核心进程已就绪 (PID: $PID)"
 
 # ---- 3. 确认 TUN 真起来了（这是唯一的入站手段）----
 if ! ip link show "$([ -n "$IFACE" ] && echo "$IFACE" || echo usque)" >/dev/null 2>&1; then
     # 接口名由内核分配，按进程的 tun 名字再查一次
     TUN_NAME=$(ip -o link show 2>/dev/null | awk '{print $2}' | tr -d ':' | grep -E '^usque|^tun' | head -1)
     if [ -z "$TUN_NAME" ]; then
-        echo "  [✖] 没有看到 TUN 接口 —— 进程在跑但没有接管"
-        tail -20 "$LOG_FILE"
+        log_e "没有看到 TUN 接口 —— 进程在跑但没有接管"
+        tail -20 "$LOG_FILE" | while IFS= read -r _l; do log_i "    $_l"; done
         exit 1
     fi
 fi
-echo "  [+] TUN 已建立"
+log_i "TUN 已建立"
 
-echo "🎉 启动完成（WARP MASQUE over $([ "$HTTP2" = "1" ] && echo h2 || echo h3)）"
-echo "   撤销关闭：sh 关闭.sh"
+# ---- 4. 抓一次路由状态进日志 ----
+log_state
+
+log_i "启动完成（WARP MASQUE over $([ "$HTTP2" = "1" ] && echo h2 || echo h3)）"
+log_i "撤销关闭：sh $MODDIR/关闭.sh"
+log_i "完整日志：$MODDIR/module.log / $MODDIR/client.log"

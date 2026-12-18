@@ -29,7 +29,9 @@ echo "==> 推送模块脚本（配置除外，配置是用户资产，绝不覆�
 for f in module.prop service.sh 开启.sh 关闭.sh; do
     [ -f "$ROOT/module/$f" ] && install -m 755 "$ROOT/module/$f" "$MODDIR/$f"
 done
-[ -f "$ROOT/module/common.sh" ] && install -m 644 "$ROOT/module/common.sh" "$MODDIR/common.sh"
+for f in common.sh log.sh; do
+    [ -f "$ROOT/module/$f" ] && install -m 644 "$ROOT/module/$f" "$MODDIR/$f"
+done
 
 echo "==> 首次部署时若缺少 配置.ini，则从模板生成"
 if [ ! -f "$MODDIR/配置.ini" ]; then
