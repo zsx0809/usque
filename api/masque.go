@@ -14,6 +14,7 @@ import (
 	"sync"
 
 	connectip "github.com/Diniboy1123/connect-ip-go"
+	"github.com/Diniboy1123/usque/internal"
 	"github.com/quic-go/quic-go"
 	"github.com/quic-go/quic-go/http3"
 	"github.com/yosida95/uritemplate/v3"
@@ -57,6 +58,8 @@ func PrepareTlsConfig(privKey *ecdsa.PrivateKey, peerPubKey *ecdsa.PublicKey, ce
 	if RequirePQ {
 		// fail closed at the TLS layer: never offer classical-only groups
 		tlsConfig.CurvePreferences = pqCurves
+	} else if NoPQ {
+		tlsConfig.CurvePreferences = NoPQCurves
 	} else {
 		tlsConfig.CurvePreferences = defaultCurves
 	}
@@ -173,12 +176,12 @@ func connectTunnelHTTP3(ctx context.Context, tlsConfig *tls.Config, quicConfig *
 	var udpConn *net.UDPConn
 	var err error
 	if endpoint.IP.To4() == nil {
-		udpConn, err = net.ListenUDP("udp", &net.UDPAddr{
+		udpConn, err = internal.ListenUDP("udp", &net.UDPAddr{
 			IP:   net.IPv6zero,
 			Port: 0,
 		})
 	} else {
-		udpConn, err = net.ListenUDP("udp", &net.UDPAddr{
+		udpConn, err = internal.ListenUDP("udp", &net.UDPAddr{
 			IP:   net.IPv4zero,
 			Port: 0,
 		})
@@ -269,7 +272,7 @@ type connTracker struct {
 }
 
 func (t *connTracker) dial(ctx context.Context, network, addr string) (net.Conn, error) {
-	conn, err := (&net.Dialer{}).DialContext(ctx, network, addr)
+	conn, err := internal.Dialer().DialContext(ctx, network, addr)
 	if err != nil {
 		return nil, err
 	}

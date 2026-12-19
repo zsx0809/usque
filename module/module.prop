@@ -1,0 +1,6 @@
+id=usque-ksu
+name=usque 停机卡 WARP
+version=v1.0.0
+versionCode=10000
+author=朋友 & 大肥鱼
+description=Cloudflare WARP MASQUE 隧道（usque 移植版）。停机卡适配：TLS 钉 P-256 避开 MTU 1400，nativetun + SO_MARK 策略路由全程无回环。默认不开机自启。

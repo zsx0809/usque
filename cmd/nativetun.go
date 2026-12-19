@@ -3,6 +3,10 @@ package cmd
 import (
 	"context"
 	"log"
+	"net"
+	"os"
+	"os/signal"
+	"syscall"
 	"time"
 
 	"github.com/Diniboy1123/usque/api"
@@ -167,6 +171,24 @@ var nativeTunCmd = &cobra.Command{
 			return
 		}
 
+		dnsRewrite, err := cmd.Flags().GetBool("dns-rewrite")
+		if err != nil {
+			cmd.Printf("Failed to get dns-rewrite flag: %v\n", err)
+			return
+		}
+
+		routeTable, err := cmd.Flags().GetInt("route-table")
+		if err != nil {
+			cmd.Printf("Failed to get route-table flag: %v\n", err)
+			return
+		}
+
+		mark, err := cmd.Flags().GetUint32("mark")
+		if err != nil {
+			cmd.Printf("Failed to get mark flag: %v\n", err)
+			return
+		}
+
 		onConnect, err := cmd.Flags().GetString("on-connect")
 		if err != nil {
 			cmd.Printf("Failed to get on-connect flag: %v\n", err)
@@ -196,6 +218,49 @@ var nativeTunCmd = &cobra.Command{
 
 		log.Printf("Created TUN device: %s", t.name)
 
+		// 【停机卡适配】把系统流量导进 TUN，同时用 SO_MARK 让 usque 自己的
+		// 隧道连接走物理网卡 —— 这是全链路唯一的自回环防线。
+		if routeTable != 0 {
+			if mark == 0 {
+				log.Fatalf("route table %d requires --mark (otherwise the tunnel loops into itself)", routeTable)
+			}
+			internal.Mark = mark
+			endpointIP := endpointIPOf(endpoint)
+			physTableV4 := internal.PhysicalTableFor(endpointIP)
+			if physTableV4 == 0 {
+				log.Fatalf("cannot resolve the physical routing table for endpoint %s; is the network up?", endpointIP)
+			}
+			// 【v6 物理表单独探测】endpoint 可能是 v4 字面量，而系统走 IPv6 时
+			// usque 的 v6 连接仍需要被 mark 规则送回物理网卡。拿 config 里的
+			// endpoint_v6 探一次；拿不到（没有 v6）就别装 v6 mark 规则。
+			var physTableV6 int
+			if v6 := net.ParseIP(config.AppConfig.EndpointV6); v6 != nil {
+				physTableV6 = internal.PhysicalTableFor(v6)
+			}
+			cfg := internal.PolicyRoutingConfig{
+				Table:       routeTable,
+				Mark:        mark,
+				MarkTableV4: physTableV4,
+				MarkTableV6: physTableV6,
+				CaptureV6:   t.ipv6,
+			}
+			if err := internal.ApplyPolicyRouting(cfg, t.name); err != nil {
+				log.Fatalf("Failed to install policy routing: %v", err)
+			}
+			log.Printf("Policy routing installed: mark=0x%x → v4 table %d / v6 table %d (physical), capture → table %d (dev %s)",
+				mark, physTableV4, physTableV6, routeTable, t.name)
+
+			// 退出时把规则撤掉：进程被 kill -9 时没机会跑，所以模块侧还需要
+			// 一条同等的清理（见 KSU 脚本）。
+			sigc := make(chan os.Signal, 1)
+			signal.Notify(sigc, syscall.SIGINT, syscall.SIGTERM)
+			go func() {
+				<-sigc
+				internal.RemovePolicyRouting(cfg)
+				os.Exit(0)
+			}()
+		}
+
 		hookEnv := map[string]string{
 			"USQUE_MODE":  "nativetun",
 			"USQUE_IFACE": t.name,
@@ -213,6 +278,7 @@ var nativeTunCmd = &cobra.Command{
 			ReconnectDelay:    reconnectDelay,
 			AlwaysReconnect:   alwaysReconnect,
 			UseHTTP2:          useHTTP2,
+			DNSRewrite:        dnsRewrite,
 			OnConnect:         onConnect,
 			OnDisconnect:      onDisconnect,
 			HookEnv:           hookEnv,
@@ -242,5 +308,19 @@ func init() {
 	nativeTunCmd.Flags().Bool("persist", false, "Linux only: Keep the TUN interface after exit")
 	nativeTunCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
 	nativeTunCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
+	nativeTunCmd.Flags().Int("route-table", 0, "Routing table to install for the TUN default route (0 = do not touch routing)")
+	nativeTunCmd.Flags().Bool("dns-rewrite", false, "Rewrite UDP/53 queries to 1.1.1.1 inside the tunnel (needed when the system DNS is an unreachable carrier-internal address)")
+	nativeTunCmd.Flags().Uint32("mark", 0, "Socket fwmark for usque's own outbound sockets (required when --route-table is set)")
 	rootCmd.AddCommand(nativeTunCmd)
+}
+
+// endpointIPOf extracts the IP from an endpoint address.
+func endpointIPOf(addr net.Addr) net.IP {
+	switch a := addr.(type) {
+	case *net.TCPAddr:
+		return a.IP
+	case *net.UDPAddr:
+		return a.IP
+	}
+	return nil
 }
