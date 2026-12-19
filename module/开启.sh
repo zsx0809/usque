@@ -69,12 +69,12 @@ fi
 log_i "残留清理完成"
 
 # ---- 2. 拉起核心进程 ----
-LOG_FILE="$MODDIR/client.log"
-: > "$LOG_FILE"
+CLIENT_LOG="$MODDIR/client.log"
+: > "$CLIENT_LOG"
 {
     echo "===== usque-ksu 启动 $(date '+%Y-%m-%d %H:%M:%S') ====="
     echo "SNI=$SNI ROUTE_TABLE=$ROUTE_TABLE MARK=$MARK MTU=$MTU HTTP2=$HTTP2"
-} >> "$LOG_FILE"
+} >> "$CLIENT_LOG"
 
 ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TABLE' --mark '$MARK' --mtu '$MTU' --connect-port '$CONNECT_PORT' --dns-rewrite"
 [ "$HTTP2" = "1" ] && ARGS="$ARGS --http2"
@@ -85,9 +85,9 @@ ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TAB
 ARGS="$ARGS --no-pq"
 
 if command -v setsid >/dev/null 2>&1; then
-    su 0:0 -c "setsid '$MODDIR/usque' $ARGS </dev/null >> '$LOG_FILE' 2>&1 &"
+    su 0:0 -c "setsid '$MODDIR/usque' $ARGS </dev/null >> '$CLIENT_LOG' 2>&1 &"
 else
-    su 0:0 -c "nohup '$MODDIR/usque' $ARGS </dev/null >> '$LOG_FILE' 2>&1 &"
+    su 0:0 -c "nohup '$MODDIR/usque' $ARGS </dev/null >> '$CLIENT_LOG' 2>&1 &"
 fi
 sleep 1.5
 PID=$(pgrep -f "$MODDIR/usque nativetun" | tail -1)
@@ -99,8 +99,8 @@ sleep 1.0
 
 if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
     log_e "核心进程启动失败，最新日志："
-    tail -30 "$LOG_FILE" | while IFS= read -r _l; do log_f "    $_l"; done
-    echo "  完整日志：$LOG_FILE"
+    tail -30 "$CLIENT_LOG" | while IFS= read -r _l; do log_f "    $_l"; done
+    echo "  完整日志：$CLIENT_LOG"
     exit 1
 fi
 log_i "核心进程已就绪 (PID: $PID)"
@@ -111,8 +111,8 @@ if ! ip link show "$([ -n "$IFACE" ] && echo "$IFACE" || echo usque)" >/dev/null
     TUN_NAME=$(ip -o link show 2>/dev/null | awk '{print $2}' | tr -d ':' | grep -E '^usque|^tun' | head -1)
     if [ -z "$TUN_NAME" ]; then
         log_e "没有看到 TUN 接口 —— 进程在跑但没有接管"
-        tail -20 "$LOG_FILE" | while IFS= read -r _l; do log_f "    $_l"; done
-        echo "  完整日志：$LOG_FILE"
+        tail -20 "$CLIENT_LOG" | while IFS= read -r _l; do log_f "    $_l"; done
+        echo "  完整日志：$CLIENT_LOG"
         exit 1
     fi
 fi
