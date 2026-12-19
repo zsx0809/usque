@@ -74,7 +74,7 @@ LOG_FILE="$MODDIR/client.log"
     echo "SNI=$SNI ROUTE_TABLE=$ROUTE_TABLE MARK=$MARK MTU=$MTU HTTP2=$HTTP2"
 } >> "$LOG_FILE"
 
-ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TABLE' --mark '$MARK' --mtu '$MTU' --connect-port '$CONNECT_PORT'"
+ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TABLE' --mark '$MARK' --mtu '$MTU' --connect-port '$CONNECT_PORT' --dns-rewrite"
 [ "$HTTP2" = "1" ] && ARGS="$ARGS --http2"
 [ -n "$IFACE" ] && ARGS="$ARGS --interface-name '$IFACE'"
 [ "$IPV6" != "1" ] && ARGS="$ARGS --no-tunnel-ipv6"

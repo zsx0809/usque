@@ -25,6 +25,15 @@ type PolicyRoutingConfig struct {
 	// CaptureV6 installs the IPv6 capture rule and default route (requires the
 	// tunnel to carry IPv6).
 	CaptureV6 bool
+	// BypassDests are IPs that must NOT go through the tunnel: the system's
+	// DNS servers (discovered from Android's netd at startup) belong here.
+	//
+	// 【为什么 DNS 必须绕开隧道】Android 的 DNS 是运营商内网地址
+	// （实测 120.80.80.80 / 221.5.88.88 / 2408:8888:0:8888::8）。捕获规则把它们
+	// 也导进 TUN 之后，Cloudflare 的出口服务器够不到这些内网地址，查询有去无回
+	// —— 表现是"IP 直连的 HTTP 通、需要解析域名的 HTTPS 全挂"。
+	// 停机卡的 UDP 门禁只认目的端口 53，DNS 直连本来是通的，所以让它们走物理网卡。
+	BypassDests []net.IP
 }
 
 const (
@@ -123,6 +132,42 @@ func ApplyPolicyRouting(cfg PolicyRoutingConfig, devName string) error {
 			return fmt.Errorf("policy routing: add default route via %s (family %d): %w", devName, fam, err)
 		}
 	}
+
+	// 4. DNS 服务器走物理网卡（/32 与 /128 主机路由，优先级高于默认路由）。
+	//
+	// 【为什么用主机路由而不是 ip rule】实测本机内核的 iproute2 不支持
+	// `ip rule add dport`（"argument dport is wrong"），没有按端口匹配的规则
+	// 可写。而 DNS 是"特定 IP"而不是"特定端口"：运营商 DNS 只有那几个地址，
+	// 给它们配一条更精确的路由就够了，且不改任何 iptables/owner 规则。
+	for _, ip := range cfg.BypassDests {
+		if ip == nil {
+			continue
+		}
+		physTable := cfg.MarkTableV4
+		family := netlink.FAMILY_V4
+		if ip.To4() == nil {
+			physTable = cfg.MarkTableV6
+			family = netlink.FAMILY_V6
+		}
+		if physTable == 0 {
+			continue // 该协议族没有物理表（如没开 v6），跳过
+		}
+		proute, err := netlink.RouteGet(ip)
+		if err != nil || len(proute) == 0 {
+			continue
+		}
+		via := proute[0]
+		hostRoute := &netlink.Route{
+			LinkIndex: via.LinkIndex,
+			Dst:       &net.IPNet{IP: ip, Mask: maskFor(ip)},
+			Table:     cfg.Table,
+			Family:    family,
+			Scope:     netlink.SCOPE_LINK,
+		}
+		if err := netlink.RouteReplace(hostRoute); err != nil {
+			return fmt.Errorf("policy routing: add DNS bypass route for %s: %w", ip, err)
+		}
+	}
 	return nil
 }
 
@@ -173,6 +218,26 @@ func RemovePolicyRouting(cfg PolicyRoutingConfig) {
 			_ = netlink.RouteDel(&netlink.Route{Table: cfg.Table, Family: netlink.FAMILY_V6, Dst: dst})
 		}
 	}
+	// DNS 主机路由与默认路由一起清掉（flush 表更省事，但那是破坏性的；
+	// 这里只删自己加的那些）。
+	for _, ip := range cfg.BypassDests {
+		if ip == nil {
+			continue
+		}
+		_ = netlink.RouteDel(&netlink.Route{
+			Table:  cfg.Table,
+			Dst:    &net.IPNet{IP: ip, Mask: maskFor(ip)},
+			Family: netlink.FAMILY_V4,
+		})
+	}
+}
+
+// maskFor returns the host mask (32 or 128 bits) for ip.
+func maskFor(ip net.IP) net.IPMask {
+	if ip.To4() != nil {
+		return net.CIDRMask(32, 32)
+	}
+	return net.CIDRMask(128, 128)
 }
 
 // PhysicalTableFor returns the routing table netd currently uses for traffic

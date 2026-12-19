@@ -180,6 +180,10 @@ type MaintainTunnelConfig struct {
 	// parent process env for OnConnect / OnDisconnect invocations. USQUE_EVENT
 	// and USQUE_ENDPOINT are set by MaintainTunnel itself.
 	HookEnv map[string]string
+	// DNSRewrite turns the TUN data pump into a DNS destination rewriter:
+	// queries to any DNS server are re-addressed to 1.1.1.1 (see
+	// internal/dnsrewrite.go for why).
+	DNSRewrite bool
 }
 
 // cloneHookEnv returns a shallow copy of src so concurrent hook invocations
@@ -300,6 +304,10 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		pumpCtx, cancelPumps := context.WithCancel(ctx)
 		var wg sync.WaitGroup
 		var readMu sync.Mutex
+		var dnsRewriter *internal.DNSRewriter
+		if cfg.DNSRewrite {
+			dnsRewriter = internal.NewDNSRewriter()
+		}
 
 		wg.Add(2)
 
@@ -321,6 +329,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 				if pumpCtx.Err() != nil {
 					packetBufferPool.Put(buf)
 					return
+				}
+				if dnsRewriter != nil {
+					dnsRewriter.Upstream(buf[datagramContextIDHeadroom : datagramContextIDHeadroom+n])
 				}
 				icmp, err := ipConn.WritePacketBuffer(buf, datagramContextIDHeadroom, n)
 				if err != nil {
@@ -361,6 +372,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 					}
 					log.Printf("Error reading from IP connection: %v, continuing...", err)
 					continue
+				}
+				if dnsRewriter != nil {
+					dnsRewriter.Downstream(packet)
 				}
 				if err := cfg.Device.WritePacket(packet); err != nil {
 					errChan <- fmt.Errorf("failed to write to TUN device: %w", err)

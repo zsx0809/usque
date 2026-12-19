@@ -171,6 +171,12 @@ var nativeTunCmd = &cobra.Command{
 			return
 		}
 
+		dnsRewrite, err := cmd.Flags().GetBool("dns-rewrite")
+		if err != nil {
+			cmd.Printf("Failed to get dns-rewrite flag: %v\n", err)
+			return
+		}
+
 		routeTable, err := cmd.Flags().GetInt("route-table")
 		if err != nil {
 			cmd.Printf("Failed to get route-table flag: %v\n", err)
@@ -272,6 +278,7 @@ var nativeTunCmd = &cobra.Command{
 			ReconnectDelay:    reconnectDelay,
 			AlwaysReconnect:   alwaysReconnect,
 			UseHTTP2:          useHTTP2,
+			DNSRewrite:        dnsRewrite,
 			OnConnect:         onConnect,
 			OnDisconnect:      onDisconnect,
 			HookEnv:           hookEnv,
@@ -302,6 +309,7 @@ func init() {
 	nativeTunCmd.Flags().String("on-connect", "", "Path to an executable to run after each successful tunnel connect (no args; context via USQUE_* env vars)")
 	nativeTunCmd.Flags().String("on-disconnect", "", "Path to an executable to run after each tunnel disconnect (no args; context via USQUE_* env vars)")
 	nativeTunCmd.Flags().Int("route-table", 0, "Routing table to install for the TUN default route (0 = do not touch routing)")
+	nativeTunCmd.Flags().Bool("dns-rewrite", false, "Rewrite UDP/53 queries to 1.1.1.1 inside the tunnel (needed when the system DNS is an unreachable carrier-internal address)")
 	nativeTunCmd.Flags().Uint32("mark", 0, "Socket fwmark for usque's own outbound sockets (required when --route-table is set)")
 	rootCmd.AddCommand(nativeTunCmd)
 }
