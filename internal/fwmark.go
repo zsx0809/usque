@@ -22,6 +22,16 @@ import (
 // unmodified deployments keep upstream behaviour.
 var Mark uint32
 
+// SockBuf is the SO_RCVBUF/SO_SNDBUF size in bytes applied to usque's own
+// outbound sockets. Zero leaves the kernel defaults untouched.
+//
+// 【为什么需要它】外层 TCP 的自动调优在本机被压到 ~340KB 通告窗口，
+// RTT 268ms 时把吞吐天花板钉在 ~1.3MB/s。显式给一个 4MB 缓冲后窗口上限
+// 抬到 ~15MB/s，让 Cloudflare 放开限速时不会被本地窗口卡住。
+// 注意：显式 setsockopt 会关闭 tcp_moderate_rcvbuf 的自动调优，
+// 所以这个值必须一次给够。
+var SockBuf int
+
 // Dialer returns a net.Dialer carrying the mark. When Mark is 0 the dialer is a
 // plain zero-value Dialer, so behaviour is identical to upstream.
 func Dialer() *net.Dialer {
@@ -34,7 +44,7 @@ func Dialer() *net.Dialer {
 // *net.UDPConn（见 api/masque.go 的 connectTunnelHTTP3），而 net.ListenUDP 没有
 // 设置 socket option 的口子。这里用 net.ListenConfig.Control 补上。
 func ListenUDP(network string, laddr *net.UDPAddr) (*net.UDPConn, error) {
-	if Mark == 0 {
+	if Mark == 0 && SockBuf == 0 {
 		return net.ListenUDP(network, laddr)
 	}
 	lc := net.ListenConfig{Control: Control()}

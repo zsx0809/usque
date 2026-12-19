@@ -46,6 +46,7 @@ AUTO_START=$(read_kv '开机自启|autostart'); [ -z "$AUTO_START" ] && AUTO_STA
 HTTP2=$(read_kv 'HTTP2|http2'); [ -z "$HTTP2" ] && HTTP2=1
 CONNECT_PORT=$(read_kv '连接端口|connect_port'); [ -z "$CONNECT_PORT" ] && CONNECT_PORT=443
 IPV6=$(read_kv 'IPv6|ipv6|enable_ipv6'); [ -z "$IPV6" ] && IPV6=1
+SOCK_BUF=$(read_kv '缓冲|sock_buf|sockbuf'); [ -z "$SOCK_BUF" ] && SOCK_BUF=4194304
 
 log_i "=========================================="
 log_i "   usque-ksu 启动 (停机卡 · WARP MASQUE)"
@@ -57,6 +58,7 @@ log_i "  隧道 IPv6  : $([ "$IPV6" = "1" ] && echo "启用（同时装 v6 捕�
 log_i "  MTU        : $MTU"
 log_i "  传输       : $([ "$HTTP2" = "1" ] && echo 'HTTP/2 over TCP+TLS' || echo 'HTTP/3 over QUIC')"
 log_i "  连接端口   : $CONNECT_PORT"
+log_i "  socket 缓冲: $SOCK_BUF"
 log_i "  开机自启   : $AUTO_START"
 
 # ---- 1. 清理残留（确保不在脏状态上启动）----
@@ -78,6 +80,7 @@ ARGS="nativetun -c '$CONFIG_JSON' --sni-address '$SNI' --route-table '$ROUTE_TAB
 [ "$HTTP2" = "1" ] && ARGS="$ARGS --http2"
 [ -n "$IFACE" ] && ARGS="$ARGS --interface-name '$IFACE'"
 [ "$IPV6" != "1" ] && ARGS="$ARGS --no-tunnel-ipv6"
+[ "$SOCK_BUF" != "0" ] && ARGS="$ARGS --sock-buf '$SOCK_BUF'"
 # 停机卡必然要 --no-pq：ClientHello 带 PQ 混合 key share 会顶到 1496B > MTU 1400
 ARGS="$ARGS --no-pq"
 

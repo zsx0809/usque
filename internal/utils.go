@@ -9,21 +9,11 @@ import (
 	"errors"
 	"log"
 	"math/big"
-	"net"
-	"strconv"
 	"strings"
 	"time"
 
 	"github.com/quic-go/quic-go"
 )
-
-// PortMapping represents a network port forwarding rule.
-type PortMapping struct {
-	BindAddress string // The address to bind the local port.
-	LocalPort   int    // The local port number.
-	RemoteIP    string // The remote destination IP address.
-	RemotePort  int    // The remote destination port number.
-}
 
 // GenerateRandomAndroidSerial generates a random 8-byte Android-like device identifier
 // and returns it as a hexadecimal string.
@@ -64,16 +54,6 @@ func GenerateRandomWgPubkey() (string, error) {
 //   - string: The formatted time string.
 func TimeAsCfString(t time.Time) string {
 	return t.Format("2006-01-02T15:04:05.000-07:00")
-}
-
-// GenerateEcKeyPair generates a new ECDSA key pair using the P-256 curve.
-//
-// Returns:
-//   - []byte: The marshalled private key in ASN.1 DER format.
-//   - []byte: The marshalled public key in PKIX format.
-//   - error:  An error if key generation or marshalling fails.
-func GenerateEcKeyPair() ([]byte, []byte, error) {
-	return GenerateEcKeyPairFor(DefaultKeyType)
 }
 
 // GenerateEcKeyPairFor generates a new ECDSA key pair for the named client key type
@@ -146,167 +126,6 @@ func DefaultQuicConfig(keepalivePeriod time.Duration, initialPacketSize uint16) 
 		KeepAlivePeriod:   keepalivePeriod,
 		InitialPacketSize: initialPacketSize,
 	}
-}
-
-// parsePortMapping is an internal helper function that parses a port mapping string into its components.
-//
-// It handles IPv6 addresses enclosed in brackets and various format edge cases.
-//
-// Parameters:
-//   - port: string - The port mapping string.
-//
-// Returns:
-//   - string: The bind address.
-//   - int: The local port.
-//   - string: The remote hostname/IP.
-//   - int: The remote port.
-//   - error: An error if parsing fails.
-func parsePortMapping(port string) (bindAddress string, localPort int, remoteHost string, remotePort int, err error) {
-	parts, splitErr := splitPortMapping(port)
-	if splitErr != nil || (len(parts) != 3 && len(parts) != 4) {
-		return "", 0, "", 0, errors.New("invalid port mapping format (expected format: [bind_address:]local_port:remote_host:remote_port)")
-	}
-	if len(parts) == 3 {
-		bindAddress = "localhost" // Default to localhost
-	} else {
-		bindAddress = parts[0]
-		parts = parts[1:] // Shift forward
-	}
-
-	// Parse local port
-	localPort, err = strconv.Atoi(parts[0])
-	if err != nil || localPort <= 0 || localPort > 65535 {
-		return "", 0, "", 0, errors.New("invalid local port")
-	}
-
-	// Validate remote host (allow both hostnames and IPs)
-	remoteHost = parts[1]
-	if net.ParseIP(remoteHost) == nil && !isValidHostname(remoteHost) {
-		return "", 0, "", 0, errors.New("invalid remote hostname/IP")
-	}
-
-	// Parse remote port
-	remotePort, err = strconv.Atoi(parts[2])
-	if err != nil || remotePort <= 0 || remotePort > 65535 {
-		return "", 0, "", 0, errors.New("invalid remote port")
-	}
-
-	// Convert "localhost" or hostnames to actual addresses
-	if bindAddress == "*" {
-		bindAddress = "0.0.0.0" // Allow all interfaces
-	}
-
-	// Validate bind address (support both IPs and hostnames)
-	bindAddress, err = resolveBindAddress(bindAddress)
-	if err != nil {
-		return "", 0, "", 0, errors.New("invalid local address: " + err.Error())
-	}
-
-	remoteHost, err = resolveBindAddress(remoteHost)
-	if err != nil {
-		return "", 0, "", 0, errors.New("invalid remote address: " + err.Error())
-	}
-
-	return bindAddress, localPort, remoteHost, remotePort, nil
-}
-
-// splitPortMapping splits a port mapping on ':' while treating bracketed
-// IPv6 literals ("[::1]") as a single field. Brackets are stripped from the result.
-func splitPortMapping(s string) ([]string, error) {
-	var parts []string
-	for {
-		if strings.HasPrefix(s, "[") {
-			end := strings.IndexByte(s, ']')
-			if end == -1 {
-				return nil, errors.New("unclosed '['")
-			}
-			parts = append(parts, s[1:end])
-			s = s[end+1:]
-			if s == "" {
-				return parts, nil
-			}
-			if s[0] != ':' {
-				return nil, errors.New("expected ':' after ']'")
-			}
-			s = s[1:]
-			continue
-		}
-		head, rest, found := strings.Cut(s, ":")
-		parts = append(parts, head)
-		if !found {
-			return parts, nil
-		}
-		s = rest
-	}
-}
-
-// ParsePortMapping parses a port mapping string into a structured PortMapping.
-//
-// The expected format is: `[bind_address:]local_port:remote_host:remote_port`.
-//
-// Parameters:
-//   - port: string - The port mapping string.
-//
-// Returns:
-//   - PortMapping: A structured representation of the parsed port mapping.
-//   - error:       An error if the parsing fails.
-func ParsePortMapping(port string) (PortMapping, error) {
-	bindAddress, localPort, remoteHost, remotePort, err := parsePortMapping(port)
-	if err != nil {
-		return PortMapping{}, err
-	}
-
-	return PortMapping{
-		BindAddress: bindAddress,
-		LocalPort:   localPort,
-		RemoteIP:    remoteHost,
-		RemotePort:  remotePort,
-	}, nil
-}
-
-// resolveBindAddress resolves a hostname or IP to its string representation.
-//
-// Parameters:
-//   - addr: string - The hostname or IP.
-//
-// Returns:
-//   - string: The resolved IP address.
-//   - error:  An error if resolution fails.
-func resolveBindAddress(addr string) (string, error) {
-	tcpAddr, err := net.ResolveTCPAddr("tcp", net.JoinHostPort(addr, "0")) // Resolve the address
-	if err != nil {
-		return "", err
-	}
-	return tcpAddr.IP.String(), nil // Return resolved IP
-}
-
-// isValidHostname checks if a given hostname is valid.
-// Pretty ugly for now, needs to be refactored.
-//
-// Parameters:
-//   - hostname: string - The hostname to validate.
-//
-// Returns:
-//   - bool: True if valid, false otherwise.
-func isValidHostname(hostname string) bool {
-	// Must contain at least one dot (.) unless it's "localhost"
-	if hostname == "localhost" {
-		return true
-	}
-	return strings.Contains(hostname, ".")
-}
-
-// LoginToBase64 encodes a username and password into a base64-encoded string in "username:password" format.
-// This is commonly used for HTTP Basic Authentication.
-//
-// Parameters:
-//   - username: string - The username to encode.
-//   - password: string - The password to encode.
-//
-// Returns:
-//   - string: The base64-encoded "username:password" string.
-func LoginToBase64(username, password string) string {
-	return base64.StdEncoding.EncodeToString([]byte(username + ":" + password))
 }
 
 // CheckIfname validates a network interface name according to the following rules:

@@ -189,6 +189,15 @@ var nativeTunCmd = &cobra.Command{
 			return
 		}
 
+		sockBuf, err := cmd.Flags().GetInt("sock-buf")
+		if err != nil {
+			cmd.Printf("Failed to get sock-buf flag: %v\n", err)
+			return
+		}
+		if sockBuf > 0 {
+			internal.SockBuf = sockBuf
+		}
+
 		onConnect, err := cmd.Flags().GetString("on-connect")
 		if err != nil {
 			cmd.Printf("Failed to get on-connect flag: %v\n", err)
@@ -311,6 +320,7 @@ func init() {
 	nativeTunCmd.Flags().Int("route-table", 0, "Routing table to install for the TUN default route (0 = do not touch routing)")
 	nativeTunCmd.Flags().Bool("dns-rewrite", false, "Rewrite UDP/53 queries to 1.1.1.1 inside the tunnel (needed when the system DNS is an unreachable carrier-internal address)")
 	nativeTunCmd.Flags().Uint32("mark", 0, "Socket fwmark for usque's own outbound sockets (required when --route-table is set)")
+	nativeTunCmd.Flags().Int("sock-buf", 0, "SO_RCVBUF/SO_SNDBUF size in bytes for usque's own outbound sockets (0 = kernel default)")
 	rootCmd.AddCommand(nativeTunCmd)
 }
 
