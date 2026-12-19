@@ -96,7 +96,8 @@ sleep 1.0
 
 if [ -z "$PID" ] || ! kill -0 "$PID" 2>/dev/null; then
     log_e "核心进程启动失败，最新日志："
-    tail -30 "$LOG_FILE" | while IFS= read -r _l; do log_i "    $_l"; done
+    tail -30 "$LOG_FILE" | while IFS= read -r _l; do log_f "    $_l"; done
+    echo "  完整日志：$LOG_FILE"
     exit 1
 fi
 log_i "核心进程已就绪 (PID: $PID)"
@@ -107,7 +108,8 @@ if ! ip link show "$([ -n "$IFACE" ] && echo "$IFACE" || echo usque)" >/dev/null
     TUN_NAME=$(ip -o link show 2>/dev/null | awk '{print $2}' | tr -d ':' | grep -E '^usque|^tun' | head -1)
     if [ -z "$TUN_NAME" ]; then
         log_e "没有看到 TUN 接口 —— 进程在跑但没有接管"
-        tail -20 "$LOG_FILE" | while IFS= read -r _l; do log_i "    $_l"; done
+        tail -20 "$LOG_FILE" | while IFS= read -r _l; do log_f "    $_l"; done
+        echo "  完整日志：$LOG_FILE"
         exit 1
     fi
 fi

@@ -2,11 +2,11 @@
 # ==============================================================================
 # usque-ksu · 日志库
 #
-# 单一真值：所有脚本输出都走 log_i / log_w / log_e，同时进终端与 module.log。
-# 这样朋友手动跑 开启.sh 时既有回显，事后也能从 module.log 复查每一步。
+# log_i / log_w / log_e  → 终端 + module.log
+# log_file_only          → 只写 module.log（详细输出用，不刷终端）
+# log_cmd                → 终端只有一行摘要，命令输出只进日志
 #
 # 轮转：module.log 超过 256KB 时把旧文件挪成 module.log.1（只留一份）。
-# 不轮转的话，长时间运行会把模块目录撑爆，且 grep 定位变慢。
 # ==============================================================================
 
 LOG_MAX_BYTES=262144
@@ -25,38 +25,40 @@ log_init() {
 
 log_ts() { date '+%Y-%m-%d %H:%M:%S'; }
 
+# 只写日志文件，不打印终端（详细诊断用）
+log_f() {
+    printf '%s [DETAIL] %s\n' "$(log_ts)" "$*" >> "$LOG_FILE"
+}
+
 log_i() {
-    _line="$(log_ts) [INFO] $*"
-    printf '%s\n' "$_line" >> "$LOG_FILE"
+    printf '%s [INFO] %s\n' "$(log_ts)" "$*" >> "$LOG_FILE"
     printf '%s\n' "$*"
 }
 
 log_w() {
-    _line="$(log_ts) [WARN] $*"
-    printf '%s\n' "$_line" >> "$LOG_FILE"
-    printf '%s\n' "  [!] $*"
+    printf '%s [WARN] %s\n' "$(log_ts)" "$*" >> "$LOG_FILE"
+    printf '  [!] %s\n' "$*"
 }
 
 log_e() {
-    _line="$(log_ts) [ERROR] $*"
-    printf '%s\n' "$_line" >> "$LOG_FILE"
-    printf '%s\n' "  [✖] $*"
+    printf '%s [ERROR] %s\n' "$(log_ts)" "$*" >> "$LOG_FILE"
+    printf '  [✖] %s\n' "$*"
 }
 
-# 跑一条命令并把输出记进日志（终端只显示摘要行）。
+# 跑一条命令：终端只打一行摘要，完整输出只进日志文件。
 log_cmd() {
     _out=$("$@" 2>&1)
     _rc=$?
-    log_i "\$ $* (rc=$_rc)"
+    log_f "\$ $* (rc=$_rc)"
     [ -n "$_out" ] && printf '%s\n' "$_out" | while IFS= read -r _l; do
-        log_i "    $_l"
+        log_f "    $_l"
     done
     return $_rc
 }
 
-# 抓一次系统路由状态进日志。定位"规则没装上 / 装错表 / 残留"全靠它。
+# 抓一次系统路由状态进日志（只写文件，终端不刷屏）。
 log_state() {
-    log_i "--- 路由状态 $(log_ts) ---"
+    log_f "--- 路由状态 $(log_ts) ---"
     log_cmd ip rule show
     log_cmd ip -6 rule show
     log_cmd ip route show table "${ROUTE_TABLE:-12345}"

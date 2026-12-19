@@ -26,7 +26,7 @@ case "$ELF_INFO" in
 esac
 
 echo "==> 推送模块脚本（配置除外，配置是用户资产，绝不覆盖）"
-for f in module.prop service.sh 开启.sh 关闭.sh; do
+for f in module.prop service.sh 开启.sh 关闭.sh 检测.sh; do
     [ -f "$ROOT/module/$f" ] && install -m 755 "$ROOT/module/$f" "$MODDIR/$f"
 done
 for f in common.sh log.sh; do
