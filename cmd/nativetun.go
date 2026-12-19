@@ -104,6 +104,18 @@ var nativeTunCmd = &cobra.Command{
 			return
 		}
 
+		// 【IPv6 优先，IPv4 兜底】--ipv6 选中的是主端点；v4 端点作为
+		// FallbackEndpoints 排在后面。主端点连不上时自动退到 v4，下一轮
+		// 重连仍先试主端点，恢复后自动切回。
+		var fallbackEndpoints []net.Addr
+		if useIPv6 {
+			if v4ep, ferr := config.SelectEndpointFromConfig(useHTTP2, false, connectPort); ferr == nil {
+				fallbackEndpoints = append(fallbackEndpoints, v4ep)
+			} else {
+				log.Printf("IPv4 fallback endpoint unavailable: %v", ferr)
+			}
+		}
+
 		if insecure {
 			config.WarnInsecure()
 		}
@@ -234,17 +246,37 @@ var nativeTunCmd = &cobra.Command{
 				log.Fatalf("route table %d requires --mark (otherwise the tunnel loops into itself)", routeTable)
 			}
 			internal.Mark = mark
-			endpointIP := endpointIPOf(endpoint)
-			physTableV4 := internal.PhysicalTableFor(endpointIP)
-			if physTableV4 == 0 {
-				log.Fatalf("cannot resolve the physical routing table for endpoint %s; is the network up?", endpointIP)
+			// 【物理表按协议族分别探测】主端点可能是 v6，那 PhysicalTableFor
+			// 拿到的是 v6 的物理表；v4 的表要另探一次。两族各一条 mark 规则，
+			// 少一条就会让那一族的隧道连接被捕获规则卷进 TUN（自回环）。
+			var physTableV4, physTableV6 int
+			for _, ep := range append([]net.Addr{endpoint}, fallbackEndpoints...) {
+				ip := endpointIPOf(ep)
+				if ip == nil {
+					continue
+				}
+				if ip.To4() != nil {
+					if physTableV4 == 0 {
+						physTableV4 = internal.PhysicalTableFor(ip)
+					}
+				} else if physTableV6 == 0 {
+					physTableV6 = internal.PhysicalTableFor(ip)
+				}
 			}
-			// 【v6 物理表单独探测】endpoint 可能是 v4 字面量，而系统走 IPv6 时
-			// usque 的 v6 连接仍需要被 mark 规则送回物理网卡。拿 config 里的
-			// endpoint_v6 探一次；拿不到（没有 v6）就别装 v6 mark 规则。
-			var physTableV6 int
-			if v6 := net.ParseIP(config.AppConfig.EndpointV6); v6 != nil {
-				physTableV6 = internal.PhysicalTableFor(v6)
+			// 兜底：某族的主端点没探到表（例如只配了 v4 端点），拿 config 里
+			// 该族的端点地址再探一次；仍探不到就当那一族没有物理路由。
+			if physTableV4 == 0 {
+				if v4 := net.ParseIP(config.AppConfig.EndpointV4); v4 != nil {
+					physTableV4 = internal.PhysicalTableFor(v4)
+				}
+			}
+			if physTableV6 == 0 {
+				if v6 := net.ParseIP(config.AppConfig.EndpointV6); v6 != nil {
+					physTableV6 = internal.PhysicalTableFor(v6)
+				}
+			}
+			if physTableV4 == 0 {
+				log.Fatalf("cannot resolve the IPv4 physical routing table; is the network up?")
 			}
 			cfg := internal.PolicyRoutingConfig{
 				Table:       routeTable,
@@ -282,6 +314,7 @@ var nativeTunCmd = &cobra.Command{
 			KeepalivePeriod:   keepalivePeriod,
 			InitialPacketSize: initialPacketSize,
 			Endpoint:          endpoint,
+			FallbackEndpoints: fallbackEndpoints,
 			Device:            dev,
 			MTU:               mtu,
 			ReconnectDelay:    reconnectDelay,
