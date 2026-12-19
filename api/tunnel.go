@@ -165,6 +165,10 @@ type MaintainTunnelConfig struct {
 	KeepalivePeriod   time.Duration
 	InitialPacketSize uint16
 	Endpoint          net.Addr
+	// FallbackEndpoints are tried in order after Endpoint fails to connect.
+	// Endpoint is always retried first on the next cycle, so a healthy primary
+	// takes over again as soon as it comes back.
+	FallbackEndpoints []net.Addr
 	Device            TunnelDevice
 	MTU               int
 	ReconnectDelay    time.Duration
@@ -180,6 +184,10 @@ type MaintainTunnelConfig struct {
 	// parent process env for OnConnect / OnDisconnect invocations. USQUE_EVENT
 	// and USQUE_ENDPOINT are set by MaintainTunnel itself.
 	HookEnv map[string]string
+	// DNSRewrite turns the TUN data pump into a DNS destination rewriter:
+	// queries to any DNS server are re-addressed to 1.1.1.1 (see
+	// internal/dnsrewrite.go for why).
+	DNSRewrite bool
 }
 
 // cloneHookEnv returns a shallow copy of src so concurrent hook invocations
@@ -211,6 +219,37 @@ func sleepCtx(ctx context.Context, d time.Duration) error {
 	}
 }
 
+// dialEndpoint performs one CONNECT-IP attempt against ep. A non-200 response
+// is reported as an error so the caller can move on to the next endpoint.
+func dialEndpoint(ctx context.Context, cfg MaintainTunnelConfig, ep net.Addr) (func(), *connectip.Conn, error) {
+	log.Printf("Establishing MASQUE connection to %s", ep)
+	closeConn, ipConn, rsp, err := ConnectTunnel(
+		ctx,
+		cfg.TLSConfig,
+		internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
+		internal.ConnectURI,
+		ep,
+		cfg.UseHTTP2,
+	)
+	if err != nil {
+		if ipConn != nil {
+			_ = ipConn.Close()
+		}
+		if closeConn != nil {
+			closeConn()
+		}
+		return nil, nil, err
+	}
+	if rsp.StatusCode != 200 {
+		_ = ipConn.Close()
+		if closeConn != nil {
+			closeConn()
+		}
+		return nil, nil, fmt.Errorf("status %s", rsp.Status)
+	}
+	return closeConn, ipConn, nil
+}
+
 // MaintainTunnel continuously connects to the MASQUE server, then starts two
 // forwarding goroutines: one forwarding from the device to the IP connection (and handling
 // any ICMP reply), and the other forwarding from the IP connection to the device.
@@ -231,6 +270,10 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 	}
 
 	packetBufferPool := NewNetBuffer(cfg.MTU + datagramContextIDHeadroom)
+
+	// 【IPv6 优先 + IPv4 兜底】Endpoint 是主端点，FallbackEndpoints 依次尝试。
+	// 每轮重连都从主端点开始，主端点恢复后自动切回去。
+	endpoints := append([]net.Addr{cfg.Endpoint}, cfg.FallbackEndpoints...)
 
 	for {
 		if ctx.Err() != nil {
@@ -253,34 +296,21 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			log.Printf("Detected outbound activity (%d bytes). Reconnecting...", n)
 		}
 
-		log.Printf("Establishing MASQUE connection to %s", cfg.Endpoint)
-		closeConn, ipConn, rsp, err := ConnectTunnel(
-			ctx,
-			cfg.TLSConfig,
-			internal.DefaultQuicConfig(cfg.KeepalivePeriod, cfg.InitialPacketSize),
-			internal.ConnectURI,
-			cfg.Endpoint,
-			cfg.UseHTTP2,
+		var (
+			closeConn func()
+			ipConn    *connectip.Conn
+			endpoint  net.Addr
 		)
-		if err != nil {
-			log.Printf("Failed to connect tunnel: %v", err)
-			if ipConn != nil {
-				_ = ipConn.Close()
+		for _, ep := range endpoints {
+			c, ic, derr := dialEndpoint(ctx, cfg, ep)
+			if derr != nil {
+				log.Printf("Failed to connect tunnel via %s: %v", ep, derr)
+				continue
 			}
-			if closeConn != nil {
-				closeConn()
-			}
-			if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
-				return
-			}
-			continue
+			closeConn, ipConn, endpoint = c, ic, ep
+			break
 		}
-		if rsp.StatusCode != 200 {
-			log.Printf("Tunnel connection failed: %s", rsp.Status)
-			_ = ipConn.Close()
-			if closeConn != nil {
-				closeConn()
-			}
+		if ipConn == nil {
 			if sleepErr := sleepCtx(ctx, cfg.ReconnectDelay); sleepErr != nil {
 				return
 			}
@@ -292,7 +322,7 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		if cfg.OnConnect != "" {
 			env := cloneHookEnv(cfg.HookEnv)
 			env["USQUE_EVENT"] = "connect"
-			env["USQUE_ENDPOINT"] = cfg.Endpoint.String()
+			env["USQUE_ENDPOINT"] = endpoint.String()
 			RunHook(cfg.OnConnect, env)
 		}
 
@@ -300,6 +330,10 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 		pumpCtx, cancelPumps := context.WithCancel(ctx)
 		var wg sync.WaitGroup
 		var readMu sync.Mutex
+		var dnsRewriter *internal.DNSRewriter
+		if cfg.DNSRewrite {
+			dnsRewriter = internal.NewDNSRewriter()
+		}
 
 		wg.Add(2)
 
@@ -321,6 +355,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 				if pumpCtx.Err() != nil {
 					packetBufferPool.Put(buf)
 					return
+				}
+				if dnsRewriter != nil {
+					dnsRewriter.Upstream(buf[datagramContextIDHeadroom : datagramContextIDHeadroom+n])
 				}
 				icmp, err := ipConn.WritePacketBuffer(buf, datagramContextIDHeadroom, n)
 				if err != nil {
@@ -362,6 +399,9 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 					log.Printf("Error reading from IP connection: %v, continuing...", err)
 					continue
 				}
+				if dnsRewriter != nil {
+					dnsRewriter.Downstream(packet)
+				}
 				if err := cfg.Device.WritePacket(packet); err != nil {
 					errChan <- fmt.Errorf("failed to write to TUN device: %w", err)
 					return
@@ -369,13 +409,13 @@ func MaintainTunnel(ctx context.Context, cfg MaintainTunnelConfig) {
 			}
 		}()
 
-		err = <-errChan
+		err := <-errChan
 		log.Printf("Tunnel connection lost: %v. Reconnecting...", err)
 
 		if cfg.OnDisconnect != "" {
 			env := cloneHookEnv(cfg.HookEnv)
 			env["USQUE_EVENT"] = "disconnect"
-			env["USQUE_ENDPOINT"] = cfg.Endpoint.String()
+			env["USQUE_ENDPOINT"] = endpoint.String()
 			RunHook(cfg.OnDisconnect, env)
 		}
 

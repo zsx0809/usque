@@ -25,6 +25,12 @@ var rootCmd = &cobra.Command{
 		}
 		api.RequirePQ = requirePQ
 
+		noPQ, err := cmd.Flags().GetBool("no-pq")
+		if err != nil {
+			log.Fatalf("Failed to get no-pq flag: %v", err)
+		}
+		api.NoPQ = noPQ
+
 		if configPath != "" {
 			if err := config.LoadConfig(configPath); err != nil {
 				log.Printf("Config file not found: %v", err)
@@ -41,5 +47,6 @@ func Execute() error {
 func init() {
 	internal.InstallDefaultLogTZStamp()
 	rootCmd.PersistentFlags().Bool("require-pq", false, "Only offer post-quantum hybrid (ML-KEM) key exchanges and abort if the endpoint negotiates anything else")
+	rootCmd.PersistentFlags().Bool("no-pq", false, "Offer only classical P-256 (keeps the ClientHello under 1400-byte MTU links)")
 	rootCmd.PersistentFlags().StringP("config", "c", "config.json", "config file (default is config.json)")
 }
